@@ -44,6 +44,7 @@ internal sealed unsafe class VkSample {
 
     private SdlWindow _windowHandle;
     private ShaderCompiler? _compiler;
+    private ShaderCache? _shaderCache;
 
     private Pipeline _pipeline;
     private PipelineLayout _pipelineLayout;
@@ -145,7 +146,7 @@ internal sealed unsafe class VkSample {
         _sprite = Texture2D.FromFile(Graphics, "resources/hashbrown.png");
         _sprite2 = Texture2D.FromFile(Graphics, "resources/hashbrown2.png");
 
-        var entryPoint = "main"u8;
+        _shaderCache = new ShaderCache(_vkDevice);
 
         var vertShaderCode = _compiler.CompileShader(@"resources/base/base.vert", ShaderKind.Vertex, true);
         var fragShaderCode = _compiler.CompileShader(@"resources/base/base.frag", ShaderKind.Fragment, true);
@@ -153,24 +154,9 @@ internal sealed unsafe class VkSample {
         var data = _compiler.ReflectShader(_compiler.CompileShader(@"resources/base_textured/base.frag", ShaderKind.Fragment, true).ToArray());
         Console.WriteLine(data.ToString());
 
-        var vertmodule = new ShaderModule(_vkDevice, vertShaderCode.ToArray());
-        var fragmodule = new ShaderModule(_vkDevice, fragShaderCode.ToArray());
-
-        VkVertexInputBindingDescription vertexInputBinding = new((uint)VertexPositionColorTexture.SizeInBytes);
-        ReadOnlySpan<VkVertexInputAttributeDescription> vertexInputAttributes = stackalloc VkVertexInputAttributeDescription[3] {
-            new(location: 0, binding: 0, format: Vector3.AsFormat(), offset: (uint)Marshal.OffsetOf<VertexPositionColorTexture>(nameof(VertexPositionColorTexture.Position))),
-            new(location: 1, binding: 0, format: Vector3.AsFormat(), offset: (uint)Marshal.OffsetOf<VertexPositionColorTexture>(nameof(VertexPositionColorTexture.Color))),
-            new(location: 2, binding: 0, format: Vector2.AsFormat(), offset: (uint)Marshal.OffsetOf<VertexPositionColorTexture>(nameof(VertexPositionColorTexture.TexCoord)))
-        };
-
-        uint instanceBufferSize = (uint)(Marshal.SizeOf<InstanceTransform>() * MAX_INSTANCES);
-        _instanceBuffer = new(_vkDevice, instanceBufferSize, VkBufferUsageFlags.StorageBuffer);
-        _instanceMemory = new DeviceMemory(_instanceBuffer, VkMemoryPropertyFlags.HostVisible | VkMemoryPropertyFlags.HostCoherent);
-
         Span<DescriptorSetLayoutBinding> descriptorSetBindings = stackalloc DescriptorSetLayoutBinding[2];
         descriptorSetBindings[0] = new(0, VkDescriptorType.CombinedImageSampler, 1, VkShaderStageFlags.Fragment);
         descriptorSetBindings[1] = new(1, VkDescriptorType.StorageBuffer, 1, VkShaderStageFlags.Vertex);
-        _descriptorSetLayout = new(_vkDevice, descriptorSetBindings);
 
         VkPushConstantRange vkPushConstantRange = new VkPushConstantRange
         {
@@ -180,12 +166,32 @@ internal sealed unsafe class VkSample {
         };
         var pushConstant = new PushConstant(vkPushConstantRange.offset, vkPushConstantRange.size, vkPushConstantRange.stageFlags);
 
-        _pipelineLayout = new(_vkDevice, [_descriptorSetLayout], [pushConstant]);
+        var baseShader = _shaderCache.GetOrCreate(
+            "base",
+            vertShaderCode,
+            fragShaderCode,
+            descriptorSetBindings,
+            [pushConstant]
+        );
+
+        _descriptorSetLayout = baseShader.DescriptorSetLayout;
+        _pipelineLayout = baseShader.PipelineLayout;
+
+        uint instanceBufferSize = (uint)(Marshal.SizeOf<InstanceTransform>() * MAX_INSTANCES);
+        _instanceBuffer = new(_vkDevice, instanceBufferSize, VkBufferUsageFlags.StorageBuffer);
+        _instanceMemory = new DeviceMemory(_instanceBuffer, VkMemoryPropertyFlags.HostVisible | VkMemoryPropertyFlags.HostCoherent);
+
+        VkVertexInputBindingDescription vertexInputBinding = new((uint)VertexPositionColorTexture.SizeInBytes);
+        ReadOnlySpan<VkVertexInputAttributeDescription> vertexInputAttributes = stackalloc VkVertexInputAttributeDescription[3] {
+            new(location: 0, binding: 0, format: Vector3.AsFormat(), offset: (uint)Marshal.OffsetOf<VertexPositionColorTexture>(nameof(VertexPositionColorTexture.Position))),
+            new(location: 1, binding: 0, format: Vector3.AsFormat(), offset: (uint)Marshal.OffsetOf<VertexPositionColorTexture>(nameof(VertexPositionColorTexture.Color))),
+            new(location: 2, binding: 0, format: Vector2.AsFormat(), offset: (uint)Marshal.OffsetOf<VertexPositionColorTexture>(nameof(VertexPositionColorTexture.TexCoord)))
+        };
 
         PipelineCreationDescription pipelineDescription = new()
         {
-            VertexShader = vertmodule,
-            FragmentShader = fragmodule,
+            VertexShader = baseShader.VertexModule,
+            FragmentShader = baseShader.FragmentModule,
 
             BlendSettings = BlendSettings.AlphaBlend,
             DepthTestEnable = true,
@@ -211,9 +217,6 @@ internal sealed unsafe class VkSample {
             vertexInputAttributes,
             "main"u8
         );
-
-        Vulkan.vkDestroyShaderModule(_vkDevice, vertmodule);
-        Vulkan.vkDestroyShaderModule(_vkDevice, fragmodule);
 
         ReadOnlySpan<VertexPositionColorTexture> sourceVertexData =
         [
@@ -281,15 +284,35 @@ internal sealed unsafe class VkSample {
             throw new InvalidOperationException("texture was not created before descriptor setup.");
         }
 
-        
+
         _descriptorSet.Update(_sprite.View.ImageView, _sprite.View.Sampler, VkDescriptorType.CombinedImageSampler);
         _descriptorSet.Update(_instanceBuffer, VkDescriptorType.StorageBuffer, 1);
 
-        var spriteVertexCode = _compiler.CompileShader("resources/spritebatch/spritebatch.vert", ShaderKind.Vertex, true).ToArray();
-        var spriteFragmentCode = _compiler.CompileShader("resources/spritebatch/spritebatch.frag", ShaderKind.Fragment, true).ToArray();
-        _spriteBatch = new SpriteBatch(Graphics!, spriteVertexCode, spriteFragmentCode);
-        _spriteBatchDefaultVertex = spriteVertexCode;
-        _spriteBatchDefaultFragment = spriteFragmentCode;
+        var spriteVertexCode = _compiler.CompileShader("resources/spritebatch/spritebatch.vert", ShaderKind.Vertex, true);
+        var spriteFragmentCode = _compiler.CompileShader("resources/spritebatch/spritebatch.frag", ShaderKind.Fragment, true);
+
+        Span<DescriptorSetLayoutBinding> spriteDescriptorBindings = stackalloc DescriptorSetLayoutBinding[1];
+        spriteDescriptorBindings[0] = new(0, VkDescriptorType.CombinedImageSampler, 1, VkShaderStageFlags.Fragment);
+
+        VkPushConstantRange spritePushConstantRange = new VkPushConstantRange
+        {
+            stageFlags = VkShaderStageFlags.Vertex,
+            offset = 0,
+            size = (uint)Marshal.SizeOf<Matrix4x4>()
+        };
+        var spritePushConstant = new PushConstant(spritePushConstantRange.offset, spritePushConstantRange.size, spritePushConstantRange.stageFlags);
+
+        var spriteBatchShader = _shaderCache.GetOrCreate(
+            "spritebatch",
+            spriteVertexCode,
+            spriteFragmentCode,
+            spriteDescriptorBindings,
+            [spritePushConstant]
+        );
+
+        _spriteBatch = new SpriteBatch(Graphics!, spriteBatchShader);
+        _spriteBatchDefaultVertex = spriteVertexCode.ToArray();
+        _spriteBatchDefaultFragment = spriteFragmentCode.ToArray();
 
         _keyboard = new();
         _mouse = new();
@@ -439,7 +462,7 @@ internal sealed unsafe class VkSample {
         descriptorSets[0] = _descriptorSet;
 
         cmd.BindDescriptorSets(_pipelineLayout, descriptorSets);
-    
+
         var extent = new Vector2(graphics.MainSwapchain.Width, graphics.MainSwapchain.Height);
         cmd.SetViewport(new(0, 0, extent.X, extent.Y));
         cmd.SetScissor(new(0, 0, (uint)extent.X, (uint)extent.Y));
@@ -448,12 +471,12 @@ internal sealed unsafe class VkSample {
         cmd.BindIndexBuffer(_indexBuffer);
 
         cmd.DrawIndexed(_indexBuffer.IndexCount, (uint)_instanceCount);
-        
-        using (var sb = _spriteBatch.Begin(sortMode: SpriteSortMode.Deferred)) {
-            sb.Draw(new() { Texture = _sprite2, Position = new Vector2(100, 10), Color = Colors.Red, LayerDepth = 0.95f});
-            
-            sb.Draw(new() { Texture = _sprite, Position = new Vector2(10, 10), Color = Colors.White, LayerDepth = 0.9f});
-            sb.Draw(new() { Texture = _sprite, Position = new Vector2(150, 100), Color = Colors.White, LayerDepth = 0.9f});
+
+        using(var sb = _spriteBatch.Begin(sortMode: SpriteSortMode.Deferred)) {
+            sb.Draw(new() { Texture = _sprite2, Position = new Vector2(100, 10), Color = Colors.Red, LayerDepth = 0.95f });
+
+            sb.Draw(new() { Texture = _sprite, Position = new Vector2(10, 10), Color = Colors.White, LayerDepth = 0.9f });
+            sb.Draw(new() { Texture = _sprite, Position = new Vector2(150, 100), Color = Colors.White, LayerDepth = 0.9f });
         }
 
         graphics.End();
@@ -525,12 +548,11 @@ internal sealed unsafe class VkSample {
         Vulkan.vkDeviceWaitIdle(_vkDevice);
 
         _spriteBatch?.Dispose();
-        
+
         _sprite2?.Dispose();
         _sprite?.Dispose();
 
         _pipeline.Dispose();
-        _pipelineLayout.Dispose();
 
         _instanceBuffer.Dispose();
         _instanceMemory.Dispose();
@@ -539,7 +561,8 @@ internal sealed unsafe class VkSample {
         _indexBuffer.Dispose();
 
         _descriptorPool.Dispose();
-        _descriptorSetLayout.Dispose();
+
+        _shaderCache?.Dispose();
 
         Graphics!.Dispose();
 
